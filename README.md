@@ -18,6 +18,7 @@ It works on your local network out of the box. If you add your own relay server,
   Nobody in between can read the files or file names, not even a relay server.
 - **Verification code**: both screens show the same 6-digit code. If the codes match, nobody is intercepting the connection.
 - **Detects tampering**: if any data is changed or corrupted along the way, the transfer is rejected and the partial file is deleted.
+- **Chat**: pass text and snippets between the computers. Copy something here, paste it over there. It uses the same encryption as your files.
 - **Sets up the firewall for you**: on first run the app offers to allow itself through the firewall. You just approve the admin prompt.
 - **Optional relay**: off by default. Turn it on to reach computers in other places.
 - **Has a window and a command line**: the command line suits servers and SSH sessions.
@@ -81,6 +82,7 @@ python span.py receive -y -d ~/inbox   # auto-accept, save into ~/inbox
 python span.py list                    # show computers running the app
 python span.py send DESKTOP-ABC report.pdf photos/
 python span.py send 192.168.1.20 movie.mkv
+python span.py chat DESKTOP-ABC        # chat in the terminal (see Chat below)
 python span.py firewall                # allow the app through the firewall
 python span.py gui --classic           # the simple single-window app
 ```
@@ -112,6 +114,39 @@ flutter build apk --release        # result: build/app/outputs/flutter-apk/app-r
 ```
 
 `flutter test test/interop_test.dart` checks the Dart protocol against `span.py` in both directions, including through the relay. It needs Python with `cryptography`.
+## Chat
+
+Sometimes you only need to move a bit of text: a command, a link, a password, a few lines of code.
+Click **Chat** at the top of the window to open the chat pane next to the other computer's folder.
+
+- When you open another computer's shared folder, a chat with it opens too. You don't need to approve anything extra.
+  To chat without opening a folder, choose the computer on the right and click **Start a chat**. They click **Allow** after checking the verification code.
+- **Enter** sends. **Shift+Enter** starts a new line.
+- **Send clipboard** (or **Ctrl+Shift+V** anywhere in the window) sends whatever text is on this computer's clipboard.
+- **Copy last** (or **Ctrl+Shift+C**) puts the last message you received on this computer's clipboard, ready to paste.
+  Every message also has its own **Copy** link.
+- When a message arrives while the chat is hidden, the **Chat** button turns green and shows how many are waiting.
+
+Each message can be up to **64 KB** of text, which is plenty for a config file or a long log excerpt.
+Anything bigger is refused with a note saying so. Drag it across as a file instead.
+
+Messages go over the same encrypted, tamper-checked connection as your files, and a relay can't read them either.
+They're kept only in memory: when you close Span, the chat history is gone. Nothing is written to disk.
+
+From the command line, which is handy over SSH:
+
+```
+python span.py chat DESKTOP-ABC                  # chat in the terminal; the other side clicks Allow
+python span.py chat DESKTOP-ABC -m "hello"       # send one message and exit
+cat notes.txt | python span.py chat DESKTOP-ABC  # send a file's text as one message
+```
+
+In a terminal chat, type a line and press Enter to send it. Type `/paste` to send several lines as one message
+(finish with a line holding just `.`), and `/quit` to leave.
+`python span.py receive` also accepts chat requests: it asks you first, prints what arrives, and sends what you type.
+
+The other computer needs a version of Span that has chat. Files still work with older versions.
+If one side is older, the chat pane says chat isn't available there.
 
 ## Firewall
 
@@ -233,5 +268,8 @@ Run `python tools/make_icon.py` to regenerate the files in `assets/`: `icon.ico`
   Every later connection proves it holds that key with an HMAC tied to that specific connection, so the key is never sent again and a man-in-the-middle can't reuse it.
   Paths are checked so nothing outside the shared folder can be listed, read or written, including through symlinks.
   Disconnecting someone, or closing the app, ends their access.
+- **Chat**: each chat is its own connection with a fresh key exchange and AES-256-GCM, just like a transfer.
+  A chat that comes with an open shared folder proves itself with that folder's session key. A chat-only request needs **Allow** and a matching code.
+  Text from the other computer is always shown as plain text, never as formatting or links. On the command line, control characters are removed so a message can't send escape codes to your terminal.
 - **What's not hidden**: discovery broadcasts on the local network include the computer's name.
   If you turn on "Accept files sent to me without asking", you also skip the verification code check for sends from the command line, so leave it off on networks you don't trust.

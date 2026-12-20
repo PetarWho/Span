@@ -8,6 +8,7 @@ Runs on Windows and Linux with Python 3.8+ and the 'cryptography' package
     python span.py receive                 # headless receiver (servers, SSH sessions)
     python span.py list                    # show computers found on the network
     python span.py send <name|ip> FILES... # send from the command line
+    python span.py chat <name|ip>          # chat / pass text snippets from the command line
     python span.py firewall                # allow the app through the firewall
 
 How it works
@@ -18,6 +19,8 @@ How it works
     verification code; if the codes match, nobody is intercepting. The
     receiver must accept each transfer (unless auto-accept is on), and incoming
     paths are sanitised so nothing can be written outside the download folder.
+  * Chat: short text messages (up to 64 KB each) travel over the same kind of
+    encrypted connection, so they get the same encryption and tamper checks.
 """
 import argparse
 import errno
@@ -61,6 +64,9 @@ MAX_RECORD = 16 * 1024 * 1024
 HANDSHAKE_TIMEOUT = 15
 ACCEPT_WAIT = 300  # seconds the sender waits for the receiver to click Accept
 IO_TIMEOUT = 60
+MAX_CHAT = 64 * 1024  # largest chat message, in bytes of UTF-8 text
+CHAT_PING = 25        # seconds between keep-alives on an idle chat
+CHAT_TIMEOUT = 90     # a chat with no traffic for this long is considered dead
 CONFIG_PATH = Path.home() / ".span.json"
 LEGACY_CONFIG_PATH = Path.home() / ".lanft.json"  # name before the rename to Span
 
@@ -655,9 +661,14 @@ class Discovery:
 #          then on the same connection: list / mkdir / ping / bye requests
 #   put    {"magic","op":"put","session","auth","dest","files"}   upload into share
 #   get    {"magic","op":"get","session","auth","paths"}          download from share
+#   chat   {"magic","op":"chat","sender"[,"session","auth"]}      two-way text chat
 # put/get ride on an approved browse session. "auth" is an HMAC of the session
 # token over this connection's channel binding, and replies carry a matching
 # "proof", so the token is never exposed and cannot be relayed by a MITM.
+# chat with session/auth rides on a browse session the same way; without them
+# the receiver must click Allow after comparing the verification code. Older
+# versions ignore an op they don't know and close the connection, so a chat
+# request to them fails cleanly while files keep working.
 
 class Cancelled(Exception):
     pass
@@ -872,6 +883,7 @@ class RemoteSession:
         self.sid = self.token = None
         self.remote_name = self.root_name = ""
         self.closed = False
+        self.chats = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
 
@@ -936,6 +948,8 @@ class RemoteSession:
     def _close_socket(self):
         self.closed = True
         self._stop.set()
+        for link in list(self.chats):  # a chat lives only as long as its session
+            link.close()
         if self.sock:
             try:
                 self.sock.close()
@@ -953,6 +967,35 @@ class RemoteSession:
             finally:
                 self._lock.release()
         self._close_socket()
+
+    def open_chat(self):
+        """Open a chat with the computer whose folder this session has open.
+
+        Returns a ChatLink (call start() on it). Needs no extra approval: the
+        request is authenticated with the session key, like put/get.
+        """
+        sock, ch = _open_channel(self._dial)
+        try:
+            ch.send_json({"magic": MAGIC, "op": "chat", "sender": self.my_name, "session": self.sid,
+                          "auth": session_mac(self.token, ch.binding, b"client")})
+            sock.settimeout(IO_TIMEOUT)
+            resp = _chat_reply(ch)
+            if not hmac.compare_digest(str(resp.get("proof", "")), session_mac(self.token, ch.binding, b"server")):
+                raise TamperedError("could not verify the other computer")
+        except BaseException:
+            sock.close()
+            raise
+        sock.settimeout(CHAT_TIMEOUT)
+        link = ChatLink(sock, ch, self.remote_name, outgoing=True)
+        link.via_session = True
+        with self._lock:
+            closed = self.closed
+            if not closed:
+                self.chats.append(link)
+        if closed:  # the session ended while the chat was being set up
+            link.close()
+            raise ConnectionError("disconnected from the other computer")
+        return link
 
     def upload(self, paths, dest_rel, progress=None, ctl=None):
         """Send local files/folders into dest_rel of the other computer's share."""
@@ -991,6 +1034,196 @@ class RemoteSession:
             raise
 
 
+# ------------------------------------------------------------------------ chat
+#
+# A chat is one long-lived encrypted connection on which either side may send
+# at any time (browse sessions, by contrast, are strictly request/response):
+#   {"op":"msg","text"}   a message, at most MAX_CHAT bytes of UTF-8 text
+#   {"op":"ping"}         keep-alive, sent after CHAT_PING seconds of quiet
+#   {"op":"bye"}          the sender is leaving; the connection then closes
+# Ops a version doesn't know are ignored, so later versions can add more.
+# Every message is a SecureChannel record: encrypted and authenticated exactly
+# like file data, so tampered, replayed or reordered messages end the chat.
+# Nothing is written to disk; the history lives only in the window.
+
+def chat_text(text):
+    """Tidy a message before sending it. Raises ValueError if it can't be sent."""
+    if not isinstance(text, str):
+        raise ValueError("only text can be sent in the chat")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.encode("utf-8", "replace").decode("utf-8")  # drops broken surrogates
+    if not text.strip():
+        raise ValueError("the message is empty")
+    size = len(text.encode("utf-8"))
+    if size > MAX_CHAT:
+        raise ValueError(f"the message is {human(size)}, but chat messages can be at most "
+                         f"{human(MAX_CHAT)} - send it as a file instead")
+    return text
+
+
+def terminal_safe(text):
+    """Replace control characters in text from the network before printing it,
+    so a message can't move the cursor or send escape codes to the terminal."""
+    return "".join(c if c in "\n\t" or not (c < " " or "\x7f" <= c <= "\x9f") else "?" for c in text)
+
+
+class ChatLink:
+    """A two-way chat on one encrypted connection.
+
+    start(events) begins talking. events(kind, **info) is called on a worker
+    thread with: message(text), dropped(reason) and finally closed(error),
+    where error is None if either side hung up normally. send() only queues
+    the message, so it never blocks the caller.
+    """
+    _BYE = object()
+
+    def __init__(self, sock, ch, peer, outgoing=False):
+        self.sock, self.ch = sock, ch
+        self.peer = peer            # the other computer's name
+        self.outgoing = outgoing    # True if this computer asked for the chat
+        self.code = ch.code
+        self.via_session = False    # True if it rides on a shared-folder session
+        self.closed = False
+        self._leaving = False
+        self._events = None
+        self._out = queue.Queue()
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+
+    def start(self, events):
+        with self._lock:
+            self._events = events
+            closed = self.closed
+        if closed:  # hung up before it got going: still report it, exactly once
+            events("closed", error=None)
+            return self
+        threading.Thread(target=self._reader, daemon=True).start()
+        threading.Thread(target=self._writer, daemon=True).start()
+        return self
+
+    def send(self, text):
+        """Queue a message. Returns the text as it will be delivered."""
+        text = chat_text(text)
+        if self.closed or self._leaving:
+            raise ConnectionError("the chat has ended")
+        self._out.put({"op": "msg", "text": text})
+        return text
+
+    def close(self):
+        """Say goodbye and hang up. Safe to call more than once."""
+        self._leaving = True
+        with self._lock:
+            started = self._events is not None
+        if started:
+            self._out.put(self._BYE)
+        else:  # never started: nothing to say goodbye to
+            self._finish(None)
+
+    def wait(self, timeout=None):
+        return self._done.wait(timeout)
+
+    def _writer(self):
+        while not self.closed:
+            try:
+                item = self._out.get(timeout=CHAT_PING)
+            except queue.Empty:
+                item = {"op": "ping"}
+            try:
+                if item is self._BYE:
+                    self.ch.send_json({"op": "bye"})
+                    self.sock.shutdown(socket.SHUT_WR)
+                    if not self._done.wait(5):  # let the other side read it, then hang up anyway
+                        self._finish(None)
+                    return
+                self.ch.send_json(item)
+            except Exception as e:  # noqa: BLE001
+                self._finish(None if self._leaving else friendly(e))
+                return
+
+    def _reader(self):
+        error = None
+        try:
+            while True:
+                m = self.ch.recv_json()
+                op = m.get("op")
+                if op == "bye":
+                    break
+                if op == "msg":
+                    text = m.get("text")
+                    if not isinstance(text, str):
+                        continue
+                    text = text.encode("utf-8", "replace").decode("utf-8")
+                    if len(text.encode("utf-8")) > MAX_CHAT:
+                        self._events("dropped", reason=f"a message from {self.peer} was larger than "
+                                                       f"{human(MAX_CHAT)} and was not shown")
+                        continue
+                    self._events("message", text=text)
+                # "ping", and anything a newer version may send, needs no answer
+        except Exception as e:  # noqa: BLE001
+            if not (self._leaving or self.closed):
+                error = ("the other computer stopped answering" if isinstance(e, (socket.timeout, TimeoutError))
+                         else friendly(e))
+        self._finish(error)
+
+    def _finish(self, error):
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
+            events = self._events
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self._done.set()
+        if events:
+            events("closed", error=error)
+
+
+def _chat_reply(ch):
+    """Read the answer to a chat request. Versions without chat just hang up."""
+    try:
+        resp = ch.recv_json()
+    except ConnectionError:
+        raise RuntimeError("the other computer closed the connection - it may run an older "
+                           "version of Span without chat") from None
+    if not resp.get("ok"):
+        raise RuntimeError(str(resp.get("error", "the other computer declined the chat")))
+    return resp
+
+
+def open_chat(host, port, sender_name, on_code=None, connect=None, ctl=None):
+    """Ask another computer for a chat; someone there must click Allow.
+
+    Returns a ChatLink; call start() on it. on_code/connect work as in send_files.
+    """
+    if not load_crypto():
+        raise RuntimeError("the cryptography package is not installed")
+    ctl = ctl or SendControl()
+    dial = connect or (lambda: socket.create_connection((host, port), timeout=10))
+    try:
+        sock, ch = _open_channel(dial, ctl, on_code)
+        try:
+            ch.send_json({"magic": MAGIC, "op": "chat", "sender": sender_name})
+            sock.settimeout(ACCEPT_WAIT)
+            resp = _chat_reply(ch)
+        except BaseException:
+            sock.close()
+            raise
+    except Cancelled:
+        raise
+    except Exception:
+        if ctl.cancelled:
+            raise Cancelled()
+        raise
+    sock.settimeout(CHAT_TIMEOUT)
+    return ChatLink(sock, ch, str(resp.get("name", ""))[:64] or str(host), outgoing=True)
+
+
 # ------------------------------------------------------------------- receiving
 
 class Receiver:
@@ -1000,20 +1233,27 @@ class Receiver:
     sessions can see only it.
     ask_accept(sender, ip, files, total, code) -> bool   (files: [(Path, size)])
     ask_browse(sender, ip, code) -> bool                 (default: refuse)
+    ask_chat(sender, ip, code) -> bool                   (default: refuse)
+    on_chat(link): a chat was opened; call link.start(...). Without it, all
+    chat requests are refused. Chats from a computer that has the shared
+    folder open need no extra approval: they prove they hold the session key.
     events(kind, **info): start/progress/done/error (with direction "in" or
     "out"), session_open/session_closed.
     """
 
     def __init__(self, get_dest_dir, ask_accept, events=None, port=TRANSFER_PORT, ask_browse=None,
-                 get_name=None):
+                 get_name=None, ask_chat=None, on_chat=None):
         self.get_dest_dir = get_dest_dir
         self.ask_accept = ask_accept
         self.ask_browse = ask_browse or (lambda sender, ip, code: False)
+        self.ask_chat = ask_chat or (lambda sender, ip, code: False)
+        self.on_chat = on_chat
         self.get_name = get_name or socket.gethostname
         self.events = events or (lambda kind, **info: None)
         self.port = port
         self.srv = None
         self.sessions = {}
+        self.chats = set()
         self._ids = 0
         self._lock = threading.Lock()
 
@@ -1035,9 +1275,13 @@ class Receiver:
                 pass
         for sid in list(self.sessions):
             self.close_session(sid)
+        with self._lock:
+            chats = list(self.chats)
+        for link in chats:
+            link.close()
 
     def close_session(self, sid):
-        """Disconnect a computer that is browsing the shared folder."""
+        """Disconnect a computer that is browsing the shared folder (and its chat)."""
         with self._lock:
             s = self.sessions.pop(sid, None)
         if s:
@@ -1045,6 +1289,8 @@ class Receiver:
                 s["conn"].shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+            for link in list(s["chats"]):
+                link.close()
 
     def _root(self):
         root = Path(self.get_dest_dir())
@@ -1086,6 +1332,8 @@ class Receiver:
                     self._serve_push(ch, hdr, sender, addr[0], peer, tid)
                 elif op == "browse":
                     self._serve_browse(ch, conn, sender, addr[0], peer, tid)
+                elif op == "chat":
+                    self._serve_chat(ch, conn, hdr, sender, addr[0])
                 elif op in ("put", "get"):
                     sess = self._check_auth(hdr, ch)
                     if not sess:
@@ -1136,7 +1384,8 @@ class Receiver:
             return
         sid, token = secrets.token_hex(8), secrets.token_hex(32)
         with self._lock:
-            self.sessions[sid] = {"sid": sid, "token": token, "name": sender, "conn": conn, "peer": peer}
+            self.sessions[sid] = {"sid": sid, "token": token, "name": sender, "conn": conn, "peer": peer,
+                                  "chats": []}
         self.events("session_open", sid=sid, peer=peer, name=sender)
         try:
             ch.send_json({"ok": True, "session": sid, "token": token, "name": self.get_name(),
@@ -1164,8 +1413,48 @@ class Receiver:
             pass
         finally:
             with self._lock:
-                self.sessions.pop(sid, None)
+                s = self.sessions.pop(sid, None)
+            for link in (s["chats"] if s else []):  # the chat ends with the session
+                link.close()
             self.events("session_closed", sid=sid, peer=peer, name=sender)
+
+    def _serve_chat(self, ch, conn, hdr, sender, ip):
+        if self.on_chat is None:
+            ch.send_json({"ok": False, "error": "chat is not available on the other computer"})
+            return
+        sess = None
+        if "session" in hdr:  # from a computer that has the shared folder open
+            sess = self._check_auth(hdr, ch)
+            if not sess:
+                ch.send_json({"ok": False, "error": "not allowed - open the folder again"})
+                return
+        elif not self.ask_chat(sender, ip, ch.code):
+            ch.send_json({"ok": False, "error": "the other computer declined the chat"})
+            return
+        link = ChatLink(conn, ch, sender)
+        link.via_session = sess is not None
+        with self._lock:
+            if sess is not None:
+                if self.sessions.get(sess["sid"]) is not sess:  # disconnected meanwhile
+                    ch.send_json({"ok": False, "error": "not allowed - open the folder again"})
+                    return
+                sess["chats"].append(link)
+            self.chats.add(link)
+        try:
+            resp = {"ok": True, "name": self.get_name()}
+            if sess is not None:
+                resp["proof"] = session_mac(sess["token"], ch.binding, b"server")
+            ch.send_json(resp)
+            conn.settimeout(CHAT_TIMEOUT)
+            self.on_chat(link)
+            link.wait()
+        finally:
+            link.close()
+            link.wait(6)
+            with self._lock:
+                self.chats.discard(link)
+                if sess is not None and link in sess["chats"]:
+                    sess["chats"].remove(link)
 
     def _serve_put(self, ch, hdr, sess, peer, tid):
         dest = resolve_in_root(self._root(), hdr.get("dest", ""))
@@ -1556,13 +1845,16 @@ class App:
         self.rx_state = {}
         self.relay = None
         self.relay_choice = None  # (text shown in Address, relay peer id)
+        self.chat_windows = []
 
         root.title(APP)
         root.minsize(660, 620)
         self._build()
 
         self.disc = Discovery(self.name_var.get()).start()
-        self.recv = Receiver(lambda: self.dest, self._ask_accept, self._recv_event)
+        self.recv = Receiver(lambda: self.dest, self._ask_accept, self._recv_event,
+                             get_name=lambda: self.disc.name, ask_chat=self._ask_chat,
+                             on_chat=lambda link: self.q.put(lambda: ChatWindow(self, link)))
         try:
             self.recv.start()
             self.log(f"Ready to receive (encrypted). This computer's IP: {', '.join(local_ips()) or 'unknown'}")
@@ -1622,6 +1914,7 @@ class App:
         self.btn_files.pack(side="left", padx=2)
         self.btn_folder = ttk.Button(row, text="Send folder...", command=self._send_folder_dialog)
         self.btn_folder.pack(side="left", padx=2)
+        ttk.Button(row, text="Chat...", command=self._start_chat).pack(side="left", padx=2)
         self.btn_cancel = ttk.Button(row, text="Cancel", command=self._cancel, state="disabled")
         self.btn_cancel.pack(side="left", padx=2)
 
@@ -1868,18 +2161,17 @@ class App:
         self.btn_folder.configure(state="disabled" if busy else "normal")
         self.btn_cancel.configure(state="normal" if busy else "disabled")
 
-    def _start_send(self, paths):
-        if self.sending:
-            return
+    def _target(self):
+        """(label, host, port, connect) for the chosen computer, or None after telling the user why."""
         target = self.target_var.get().strip()
         if not target:
             messagebox.showwarning(APP, "Click a computer in the list, or type its IP address.")
-            return
+            return None
         host = port = connect = None
         if self.relay_choice and target == self.relay_choice[0]:
             if not self.relay:
                 messagebox.showerror(APP, "The relay is turned off.")
-                return
+                return None
             relay, rid = self.relay, self.relay_choice[1]
             connect = lambda: relay.connect_to(rid)  # noqa: E731
         else:
@@ -1887,7 +2179,16 @@ class App:
                 host, port = parse_target(target)
             except ValueError as e:
                 messagebox.showerror(APP, str(e))
-                return
+                return None
+        return target, host, port, connect
+
+    def _start_send(self, paths):
+        if self.sending:
+            return
+        chosen = self._target()
+        if not chosen:
+            return
+        target, host, port, connect = chosen
         self._save_name()
         ctl, name, state = SendControl(), self.name_var.get(), {}
         self.sending = ctl
@@ -1929,6 +2230,38 @@ class App:
     def _cancel(self):
         if self.sending:
             self.sending.cancel()
+
+    # ---- chat
+    def _start_chat(self):
+        chosen = self._target()
+        if not chosen:
+            return
+        target, host, port, connect = chosen
+        self._save_name()
+        self.log(f"Asking {target} for a chat...")
+
+        def on_code(code):
+            self.q.put(lambda: self.log(f"Encrypted connection up. Verification code: {code} "
+                                        "(it should match the code on the other computer)"))
+
+        def work():
+            try:
+                link = open_chat(host, port, self.name_var.get(), on_code=on_code, connect=connect)
+            except Exception as e:  # noqa: BLE001
+                self.q.put(lambda e=e: self.log(f"Chat with {target} failed: {friendly(e)}"))
+                return
+            self.q.put(lambda: ChatWindow(self, link))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ask_chat(self, sender, ip, code):
+        def ask():
+            self.root.deiconify()
+            self.root.lift()
+            return messagebox.askyesno(
+                APP, f"{sender} ({ip}) wants to chat with you.\n\n"
+                     f"Verification code:  {code}\n"
+                     f"(it should match the code on their screen)\n\nAllow?", parent=self.root)
+        return bool(self._call_main(ask))
 
     # ---- receiving (called from receiver threads)
     def _ask_accept(self, sender, ip, files, total, code):
@@ -1980,7 +2313,113 @@ class App:
             self.relay.stop()
         if self.sending:
             self.sending.cancel()
+        for w in list(self.chat_windows):
+            w.link.close()
         self.root.destroy()
+
+
+class ChatWindow:
+    """A small chat window for one ChatLink (classic window only)."""
+
+    def __init__(self, app, link):
+        self.app, self.link = app, link
+        self.last_in = ""
+        app.chat_windows.append(self)
+        self.win = win = tk.Toplevel(app.root)
+        win.title(f"Chat with {link.peer} - {APP}")
+        win.minsize(380, 320)
+        win.protocol("WM_DELETE_WINDOW", self._close)
+        f = ttk.Frame(win, padding=8)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"End-to-end encrypted. Verification code {link.code}").pack(anchor="w")
+        self.history = ScrolledText(f, height=14, state="disabled", wrap="word")
+        self.history.pack(fill="both", expand=True, pady=6)
+        self.history.tag_configure("me", foreground="#2B59C3")
+        self.history.tag_configure("them", foreground="#0E8A6E")
+        self.history.tag_configure("note", foreground="gray")
+        self.entry = tk.Text(f, height=3, wrap="word")
+        self.entry.pack(fill="x")
+        self.entry.bind("<Return>", self._on_return)
+        self.entry.bind("<KP_Enter>", self._on_return)
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Label(row, text="Enter sends, Shift+Enter starts a new line", foreground="gray").pack(side="left")
+        ttk.Button(row, text="Send", command=self._send_typed).pack(side="right")
+        ttk.Button(row, text="Send clipboard", command=self._send_clipboard).pack(side="right", padx=4)
+        ttk.Button(row, text="Copy last received", command=self._copy_last).pack(side="right")
+        self._note(f"Chat with {link.peer} started.")
+        link.start(lambda kind, **i: app.q.put(lambda: self._event(kind, i)))
+        self.entry.focus_set()
+
+    def _add(self, tag, head, text):
+        self.history.configure(state="normal")
+        self.history.insert("end", head + "\n", tag)
+        try:
+            self.history.insert("end", text.rstrip("\n") + "\n\n")
+        except tk.TclError:  # older Tk can't show characters such as emoji
+            self.history.insert("end", "".join(c if c <= "\uffff" else "\ufffd" for c in text.rstrip("\n")) + "\n\n")
+        self.history.see("end")
+        self.history.configure(state="disabled")
+
+    def _note(self, text):
+        self._add("note", time.strftime("%H:%M  ") + text, "")
+
+    def _event(self, kind, i):
+        if self not in self.app.chat_windows:  # window already closed
+            return
+        if kind == "message":
+            self.last_in = i["text"]
+            self._add("them", f"{self.link.peer}  {time.strftime('%H:%M')}", i["text"])
+            try:
+                if not self.win.focus_displayof():
+                    self.win.bell()
+            except tk.TclError:
+                pass
+        elif kind == "dropped":
+            self._note(i["reason"])
+        elif kind == "closed":
+            self._note(f"{self.link.peer} left the chat." if not i["error"] else f"Chat ended: {i['error']}")
+
+    def _send(self, text):
+        try:
+            text = self.link.send(text)
+        except (ValueError, ConnectionError) as e:
+            messagebox.showerror(APP, f"Not sent: {e}", parent=self.win)
+            return False
+        self._add("me", f"You  {time.strftime('%H:%M')}", text)
+        return True
+
+    def _on_return(self, e):
+        if not e.state & 0x0001:  # Shift held: let Tk insert the new line
+            self._send_typed()
+            return "break"
+        return None
+
+    def _send_typed(self):
+        text = self.entry.get("1.0", "end-1c")
+        if text.strip() and self._send(text):
+            self.entry.delete("1.0", "end")
+
+    def _send_clipboard(self):
+        try:
+            text = self.win.clipboard_get()
+        except tk.TclError:
+            text = ""
+        if not text.strip():
+            messagebox.showinfo(APP, "The clipboard has no text to send.", parent=self.win)
+            return
+        self._send(text)
+
+    def _copy_last(self):
+        if self.last_in:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(self.last_in)
+
+    def _close(self):
+        self.link.close()
+        if self in self.app.chat_windows:
+            self.app.chat_windows.remove(self)
+        self.win.destroy()
 
 
 def ensure_deps_gui(root):
@@ -2074,6 +2513,164 @@ def ensure_crypto_cli():
         sys.exit(f"Could not install it: {msg}")
 
 
+def _stdin_usable():
+    """True if reading stdin is safe: a background job that reads its terminal gets stopped."""
+    try:
+        if sys.stdin is None or sys.stdin.closed:
+            return False
+        if not sys.stdin.isatty() or not hasattr(os, "tcgetpgrp"):
+            return True
+        return os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    except (OSError, ValueError):
+        return False
+
+
+class CliConsole:
+    """Shares the terminal between y/N questions and chats.
+
+    A thread reads stdin line by line. A line answers the question that is
+    waiting, if any; otherwise it is a chat message for the newest open chat.
+    """
+    HELP = ("Type a message and press Enter to send it. /paste sends several lines at once "
+            "(finish with a line holding just a dot), /quit leaves.")
+
+    def __init__(self):
+        self.links = []          # open chats, newest last
+        self.reading = False
+        self.eof = False
+        try:
+            self.tty = sys.stdin is not None and sys.stdin.isatty()
+        except (OSError, ValueError):
+            self.tty = False
+        self._lines = queue.Queue()
+        self._lock = threading.Lock()
+        self._ask_lock = threading.Lock()
+        self._pending = None     # question waiting for a line
+        self._stash = []         # piped lines that arrived before any question
+        self._paste = None       # lines collected after /paste
+        self._quit = False
+
+    def start(self):
+        if _stdin_usable():
+            self.reading = True
+            threading.Thread(target=self._read_stdin, daemon=True).start()
+        return self
+
+    def _read_stdin(self):
+        while True:
+            try:
+                line = sys.stdin.readline()
+            except (OSError, ValueError, UnicodeDecodeError):
+                line = ""
+            with self._lock:
+                slot, self._pending = self._pending, None
+                if not line:
+                    self.eof = True
+            if slot:
+                slot["answer"] = line
+                slot["event"].set()
+                if line:
+                    continue
+            if not line:
+                self._lines.put(None)
+                return
+            self._lines.put(line.rstrip("\r\n"))
+
+    def ask(self, text, question):
+        """Ask a y/N question from any thread. Returns False if nobody can answer."""
+        with self._ask_lock:
+            print(text, flush=True)
+            if not self.reading:  # stdin isn't ours to read in the background: ask directly
+                try:
+                    return input(question + " [y/N] ").strip().lower() in ("y", "yes")
+                except (EOFError, OSError):
+                    return False
+            slot, wait = {"event": threading.Event(), "answer": ""}, False
+            with self._lock:
+                if self._stash:
+                    slot["answer"] = self._stash.pop(0)
+                elif self.eof:
+                    return False
+                else:
+                    self._pending, wait = slot, True
+            if wait:
+                print(question + " [y/N] ", end="", flush=True)
+                slot["event"].wait()
+            return slot["answer"].strip().lower() in ("y", "yes")
+
+    def add_chat(self, link):
+        peer = terminal_safe(link.peer)
+
+        def events(kind, **i):
+            if kind == "message":
+                body = terminal_safe(i["text"]).rstrip("\n").replace("\n", "\n    ")
+                print(f"[{time.strftime('%H:%M')}] {peer}: {body}", flush=True)
+            elif kind == "dropped":
+                print(f"({terminal_safe(i['reason'])})", flush=True)
+            elif kind == "closed":
+                with self._lock:
+                    if link in self.links:
+                        self.links.remove(link)
+                print(f"Chat with {peer} ended" + (f": {i['error']}" if i["error"] else "."), flush=True)
+        with self._lock:
+            self.links.append(link)
+        link.start(events)
+
+    def run(self, until=None, leave_on_eof=False):
+        """Handle typed lines on the calling thread until until() is true,
+        /quit is typed or (with leave_on_eof) the input ends."""
+        while not self._quit and not (until and until()):
+            try:
+                line = self._lines.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if line is None:
+                if leave_on_eof:
+                    return
+                continue
+            self._line(line)
+
+    def _line(self, line):
+        if self._paste is not None:
+            if line.strip() != ".":
+                self._paste.append(line)
+                return
+            line, self._paste = "\n".join(self._paste), None
+        elif line.strip() == "/quit":
+            self._quit = True
+            return
+        elif line.strip() == "/help":
+            print(self.HELP)
+            return
+        elif line.strip() == "/paste":
+            self._paste = []
+            print("Paste or type the lines, then a line with just a dot (.) to send them.")
+            return
+        elif not line.strip():
+            return
+        with self._lock:
+            links = list(self.links)
+            if not links and not self.tty:  # piped answers to questions, as before chat existed
+                slot, self._pending = self._pending, None
+                if slot:
+                    slot["answer"] = line
+                    slot["event"].set()
+                else:
+                    self._stash = (self._stash + [line])[-20:]
+                return
+        if not links:
+            print("(no chat is open - start one from the other computer, or with: span chat <computer>)")
+            return
+        link = links[-1]
+        try:
+            link.send(line)
+        except (ValueError, ConnectionError) as e:
+            print(f"(not sent: {e})")
+            return
+        if len(links) > 1:
+            print(f"(sent to {terminal_safe(link.peer)}, the newest of {len(links)} open chats)")
+
+
 def relay_settings(args):
     """(address, password) from command-line flags or the saved config, or None."""
     if getattr(args, "no_relay", False):
@@ -2091,23 +2688,29 @@ def cli_receive(args):
     ensure_crypto_cli()
     name = args.name or socket.gethostname()
     dest = Path(args.dir).expanduser().resolve() if args.dir else default_download_dir()
-    prompt_lock = threading.Lock()
+    console = CliConsole().start()
     bars = {}
 
     def ask(sender, ip, files, total, code):
         if args.yes:
             return True
-        with prompt_lock:
-            print(f"\n{sender} ({ip}) wants to send {len(files)} file(s), {human(total)}:")
-            for rel, size in files[:10]:
-                print(f"   {rel.as_posix()}  ({human(size)})")
-            if len(files) > 10:
-                print(f"   ...and {len(files) - 10} more")
-            print(f"Verification code: {code}  (should match the sender's screen)")
-            try:
-                return input("Accept? [y/N] ").strip().lower() in ("y", "yes")
-            except EOFError:
-                return False
+        lines = [f"\n{terminal_safe(sender)} ({ip}) wants to send {len(files)} file(s), {human(total)}:"]
+        lines += [f"   {terminal_safe(rel.as_posix())}  ({human(size)})" for rel, size in files[:10]]
+        if len(files) > 10:
+            lines.append(f"   ...and {len(files) - 10} more")
+        lines.append(f"Verification code: {code}  (should match the sender's screen)")
+        return console.ask("\n".join(lines), "Accept?")
+
+    def ask_chat(sender, ip, code):
+        if not console.reading:  # nobody can type here (background job): no chats
+            return False
+        return console.ask(f"\n{terminal_safe(sender)} ({ip}) wants to chat with you.\n"
+                           f"Verification code: {code}  (should match the other screen)", "Allow?")
+
+    def on_chat(link):
+        print(f"Chat with {terminal_safe(link.peer)} is open. Type a message and press Enter to reply "
+              "(/help for more).", flush=True)
+        console.add_chat(link)
 
     def events(kind, **i):
         if kind == "start":
@@ -2122,7 +2725,8 @@ def cli_receive(args):
             print(f"\nTransfer from {i['peer']} failed: {i['error']}")
 
     disc = Discovery(name, port=args.port).start()
-    recv = Receiver(lambda: dest, ask, events, port=args.port)
+    recv = Receiver(lambda: dest, ask, events, port=args.port, get_name=lambda: name, ask_chat=ask_chat,
+                    on_chat=on_chat)
     try:
         recv.start()
     except OSError as e:
@@ -2138,13 +2742,15 @@ def cli_receive(args):
     if firewall_status(load_config()) == "missing":
         print("Note: the firewall may block other computers. Run:  python span.py firewall")
     try:
-        while True:
-            time.sleep(1)
+        console.run()  # chat lines typed here go to the open chat
     except KeyboardInterrupt:
-        disc.stop()
-        if relay:
-            relay.stop()
-        print("\nStopped.")
+        pass
+    disc.stop()
+    recv.stop()
+    if relay:
+        relay.stop()
+    time.sleep(0.3)  # lets open chats say goodbye
+    print("\nStopped.")
 
 
 def discover(wait):
@@ -2178,8 +2784,8 @@ def cli_list(args):
         print(f"  {p['name']:<30} via relay")
 
 
-def cli_send(args):
-    ensure_crypto_cli()
+def resolve_target(args):
+    """(host, port, connect) for the computer name, IP or IP:port in args.target."""
     target, connect = args.target, None
     try:
         host, port = parse_target(target)
@@ -2201,7 +2807,13 @@ def cli_send(args):
             host, port = parse_target(target)  # fall back to DNS / hostname
     if args.port and not connect:
         port = args.port
-    print(f"Connecting to {target}...")
+    return host, port, connect
+
+
+def cli_send(args):
+    ensure_crypto_cli()
+    host, port, connect = resolve_target(args)
+    print(f"Connecting to {args.target}...")
 
     def on_code(code):
         print(f"Encrypted. Verification code: {code}  (should match the receiver's screen)")
@@ -2214,6 +2826,52 @@ def cli_send(args):
     except Exception as e:  # noqa: BLE001
         sys.exit(f"\nSend failed: {friendly(e)}")
     print(f"\nSent {n} file(s), {human(total)}.")
+
+
+def cli_chat(args):
+    """Chat in the terminal, or send one message (-m, or text piped in) and leave."""
+    ensure_crypto_cli()
+    one_shot = args.message is not None or not sys.stdin.isatty()
+    text = None
+    if one_shot:
+        try:
+            text = chat_text(args.message if args.message is not None else sys.stdin.read())
+        except ValueError as e:
+            sys.exit(f"Not sent: {e}")
+    host, port, connect = resolve_target(args)
+    print(f"Connecting to {args.target}...")
+
+    def on_code(code):
+        print(f"Encrypted. Verification code: {code}  (should match the other screen)")
+        print("Waiting for the other side to allow the chat...")
+    try:
+        link = open_chat(host, port, args.name or socket.gethostname(), on_code=on_code, connect=connect)
+    except KeyboardInterrupt:
+        sys.exit("\nCancelled.")
+    except Exception as e:  # noqa: BLE001
+        sys.exit(f"Chat failed: {friendly(e)}")
+    peer = terminal_safe(link.peer)
+
+    if one_shot:
+        result = {}
+        link.start(lambda kind, **i: result.update(error=i["error"]) if kind == "closed" else None)
+        link.send(text)
+        link.close()
+        link.wait(15)
+        if result.get("error"):
+            sys.exit(f"Chat failed: {result['error']}")
+        print(f"Sent {human(len(text.encode('utf-8')))} of text to {peer}.")
+        return
+
+    print(f"Chatting with {peer}, end-to-end encrypted. " + CliConsole.HELP)
+    console = CliConsole().start()
+    console.add_chat(link)
+    try:
+        console.run(until=lambda: link.closed, leave_on_eof=True)
+    except KeyboardInterrupt:
+        print()
+    link.close()
+    link.wait(6)
 
 
 def cli_relay(args):
@@ -2306,7 +2964,7 @@ def main(argv=None):
         p.add_argument("--relay-password", help="relay password (or set SPAN_RELAY_PASSWORD)")
         p.add_argument("--no-relay", action="store_true", help="local network only, ignore saved relay")
 
-    r = sub.add_parser("receive", help="wait for incoming files (no window)")
+    r = sub.add_parser("receive", help="wait for incoming files and chats (no window)")
     r.add_argument("-d", "--dir", help=f"folder to save into (default: {default_download_dir()})")
     r.add_argument("-y", "--yes", action="store_true", help="accept every transfer without asking")
     r.add_argument("-n", "--name", help="name shown to other computers (default: hostname)")
@@ -2320,6 +2978,17 @@ def main(argv=None):
     s.add_argument("-p", "--port", type=int, help="override port")
     s.add_argument("-w", "--wait", type=float, default=3.0, help="seconds to search the local network")
     relay_opts(s)
+
+    c = sub.add_parser("chat", help="chat with another computer, or pass it a piece of text",
+                       description="Chat with another computer running Span (window or 'receive'); they "
+                                   "click Allow first. With -m, or with text piped in "
+                                   "(cat notes.txt | span chat laptop), sends that one message and exits.")
+    c.add_argument("target", help="computer name (as shown by 'list'), IP, or IP:port")
+    c.add_argument("-m", "--message", help=f"send just this message and exit (at most {human(MAX_CHAT)})")
+    c.add_argument("-n", "--name", help="your name shown to the other computer")
+    c.add_argument("-p", "--port", type=int, help="override port")
+    c.add_argument("-w", "--wait", type=float, default=3.0, help="seconds to search the local network")
+    relay_opts(c)
 
     li = sub.add_parser("list", help="show computers running the app")
     li.add_argument("-w", "--wait", type=float, default=3.0)
@@ -2335,7 +3004,7 @@ def main(argv=None):
     st.add_argument("--out", help="also write the report to this file")
 
     args = ap.parse_args(argv)
-    {"receive": cli_receive, "send": cli_send, "list": cli_list, "relay": cli_relay,
+    {"receive": cli_receive, "send": cli_send, "chat": cli_chat, "list": cli_list, "relay": cli_relay,
      "firewall": cli_firewall, "selftest": cli_selftest}.get(
         args.cmd, lambda a: run_gui(getattr(a, "classic", False)))(args)
 
