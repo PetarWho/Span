@@ -2,8 +2,10 @@
 
 Left: this computer's folders. Right: the other computer's shared folder.
 Between them, the bridge: link state, verification code and transfers.
-Drag items across to copy them in either direction.
+Drag items across to copy them in either direction. The Chat button opens a
+third pane for passing text back and forth.
 """
+import html
 import importlib
 import json
 import re
@@ -15,13 +17,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QDateTime, QDir, QLocale, QMimeData, QObject, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QDrag, QFont, QFontDatabase, QFontMetrics, QIcon,
-                           QPainter, QPainterPath, QPen, QPixmap, QStandardItem, QStandardItemModel)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog,
+                           QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut, QStandardItem,
+                           QStandardItemModel)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
                                QFileIconProvider, QFileSystemModel, QFormLayout, QFrame, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-                               QSizePolicy, QStackedWidget, QStyle, QToolButton, QTreeView, QVBoxLayout,
-                               QWidget)
+                               QSizePolicy, QStackedWidget, QStyle, QTextBrowser, QToolButton, QTreeView,
+                               QVBoxLayout, QWidget)
 
 core = None  # the span module, set in main()
 
@@ -173,6 +176,13 @@ def stylesheet():
     QDialog {{ background: {surface}; }}
     #codeBox {{ background: {paper}; border-radius: 8px; }}
     QPlainTextEdit {{ background: {surface}; border: 1px solid {line}; border-radius: 6px; }}
+
+    QPushButton#chatToggle:checked {{ background: {remote_tint}; border: 1px solid {remote}; }}
+    QPushButton#chatToggle[unread="true"] {{ background: {remote}; color: white; border: 1px solid {remote}; }}
+    QTextBrowser#chatLog {{ background: {surface}; border: none; }}
+    QPlainTextEdit#chatInput {{ background: {paper}; border: 1px solid {line}; border-radius: 6px; padding: 3px; }}
+    QPlainTextEdit#chatInput:focus {{ border: 1px solid {local}; background: {surface}; }}
+    QComboBox {{ background: {surface}; border: 1px solid {line}; border-radius: 6px; padding: 4px 8px; }}
     """.format(**t)
     return re.sub(r"(\d+(?:\.\d+)?)pt", lambda m: pt(float(m.group(1))), css)
 
@@ -676,6 +686,250 @@ class DeviceItem(QWidget):
         v.addWidget(w)
 
 
+# ----------------------------------------------------------------------- chat
+
+class ChatInput(QPlainTextEdit):
+    """Message box: Enter sends, Shift+Enter starts a new line."""
+    submit = Signal()
+
+    def keyPressEvent(self, e):
+        if (e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and not e.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            self.submit.emit()
+            return
+        super().keyPressEvent(e)
+
+
+class ChatPane(QFrame):
+    """Text messages with the other computer(s), over the same encrypted links as files.
+
+    History is kept in memory only and is gone when the window closes.
+    """
+    KEEP = 300      # messages kept in the pane
+    PREVIEW = 4000  # characters shown per message; Copy always copies all of it
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.setObjectName("pane")
+        self.setFixedWidth(330)
+        self.entries = []      # {"kind": "me"/"them"/"note", "who", "text", "time"}
+        self.links = []        # open ChatLinks, newest last
+        self.last_in = ""
+        self.unread = 0
+        self.pending = None    # SendControl while asking a computer for a chat
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 14, 16, 12)
+        v.setSpacing(10)
+        self.header = PaneHeader(C["remote"], "Chat", "")
+        self.header.role.setTextFormat(Qt.TextFormat.PlainText)  # shows the other computer's name
+        self.copy_btn = tool("Copy last", "Copy the last message you received to this computer's clipboard "
+                                          "(Ctrl+Shift+C)", self.copy_last)
+        self.header.actions.addWidget(self.copy_btn)
+        hide = QToolButton()
+        hide.setText("×")
+        hide.setToolTip("Hide the chat")
+        hide.setAccessibleName("Hide the chat")
+        hide.clicked.connect(lambda: win.show_chat(False))
+        self.header.actions.addWidget(hide)
+        v.addWidget(self.header)
+        self.to_box = QComboBox()
+        self.to_box.setAccessibleName("Send messages to")
+        self.to_box.setToolTip("Which computer your messages go to")
+        v.addWidget(self.to_box)
+        self.log = QTextBrowser()
+        self.log.setObjectName("chatLog")
+        self.log.setOpenLinks(False)
+        self.log.setOpenExternalLinks(False)
+        self.log.anchorClicked.connect(self._anchor)
+        self.log.setAccessibleName("Chat messages")
+        v.addWidget(self.log, 1)
+        self.start_btn = QPushButton("Start a chat")
+        self.start_btn.setToolTip("Ask the computer chosen on the right for a chat, without opening its folder")
+        self.start_btn.clicked.connect(self._start_or_cancel)
+        v.addWidget(self.start_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.input = ChatInput()
+        self.input.setObjectName("chatInput")
+        self.input.setAccessibleName("Message")
+        self.input.setFixedHeight(78)
+        self.input.submit.connect(self.send_typed)
+        v.addWidget(self.input)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.clip_btn = tool("Send clipboard", "Send the text on this computer's clipboard (Ctrl+Shift+V)",
+                             self.send_clipboard)
+        row.addWidget(self.clip_btn)
+        row.addStretch(1)
+        self.send_btn = QPushButton("Send")
+        self.send_btn.setObjectName("primaryLocal")
+        self.send_btn.clicked.connect(self.send_typed)
+        row.addWidget(self.send_btn)
+        v.addLayout(row)
+        self._update()
+        self._render()
+
+    # ---- links
+    def add_link(self, link):
+        """Start a ChatLink and show its messages here. Call on the GUI thread."""
+        self.links.append(link)
+        self.note(f"Chat with {link.peer} is open, end-to-end encrypted.")
+        link.start(lambda kind, **i: ui(lambda: self._event(link, kind, i)))
+        self._update()
+
+    def close_all(self):
+        for link in list(self.links):
+            link.close()
+
+    def _event(self, link, kind, i):
+        if kind == "message":
+            self.last_in = i["text"]
+            self._add({"kind": "them", "who": link.peer, "text": i["text"]})
+            if not self.isVisible():
+                self.unread += 1
+                self.win.update_chat_button()
+            if not self.win.isActiveWindow():
+                QApplication.alert(self.win)
+        elif kind == "dropped":
+            self.note(i["reason"])
+        elif kind == "closed":
+            if link in self.links:
+                self.links.remove(link)
+            self.note(f"Chat with {link.peer} ended" + (f": {i['error']}." if i["error"] else "."))
+        self._update()
+
+    def _targets(self):
+        """{name: link} of the computers you can write to; the newest link per name wins."""
+        out = {}
+        for link in self.links:
+            out.pop(link.peer, None)
+            out[link.peer] = link
+        return out
+
+    def _update(self):
+        targets = self._targets()
+        names = list(targets)
+        current = self.to_box.currentText()
+        if names != [self.to_box.itemText(i) for i in range(self.to_box.count())]:
+            self.to_box.clear()
+            self.to_box.addItems(names)
+            if current in names:
+                self.to_box.setCurrentText(current)
+            else:
+                self.to_box.setCurrentIndex(len(names) - 1)
+        self.to_box.setVisible(len(names) > 1)
+        if not names:
+            role = "Asking for a chat..." if self.pending else "Not connected"
+        elif len(names) == 1:
+            role = f"With {names[0]}, encrypted"
+        else:
+            role = f"With {len(names)} computers, encrypted"
+        self.header.role.setText(role)
+        on = bool(names)
+        for w in (self.input, self.send_btn, self.clip_btn):
+            w.setEnabled(on)
+        self.input.setPlaceholderText("Message. Enter sends, Shift+Enter starts a new line." if on else
+                                      "Open another computer on the right to chat with it.")
+        self.copy_btn.setEnabled(bool(self.last_in))
+        self.start_btn.setVisible(not names and self.win.session is None)
+        self.start_btn.setText("Cancel" if self.pending else "Start a chat")
+
+    # ---- sending
+    def send(self, text):
+        """Send text to the chosen computer. Returns True if it was sent."""
+        targets = self._targets()
+        if not targets:
+            self.win.set_status("Open another computer on the right to chat with it.")
+            return False
+        link = targets.get(self.to_box.currentText()) or list(targets.values())[-1]
+        try:
+            text = link.send(text)
+        except (ValueError, ConnectionError) as e:
+            self.note(f"Not sent: {e}.")
+            return False
+        self._add({"kind": "me", "who": link.peer, "text": text})
+        return True
+
+    def send_typed(self):
+        text = self.input.toPlainText()
+        if text.strip() and self.send(text):
+            self.input.clear()
+
+    def send_clipboard(self):
+        text = QApplication.clipboard().text()
+        if not text.strip():
+            self.note("The clipboard has no text to send.")
+            return
+        if self.send(text):
+            self.win.set_status(f"Sent the clipboard ({core.human(len(text.encode('utf-8')))}).")
+
+    def copy_last(self):
+        if not self.last_in:
+            self.win.set_status("No message received yet.")
+            return
+        QApplication.clipboard().setText(self.last_in)
+        self.win.set_status("Copied the last message you received to the clipboard.")
+
+    def _anchor(self, url):
+        kind, _, idx = url.toString().partition(":")
+        if kind == "copy" and idx.isdigit() and int(idx) < len(self.entries):
+            QApplication.clipboard().setText(self.entries[int(idx)]["text"])
+            self.win.set_status("Copied to the clipboard.")
+
+    def _start_or_cancel(self):
+        if self.pending:
+            self.pending.cancel()
+        else:
+            self.win.start_chat()
+
+    # ---- history
+    def note(self, text):
+        self._add({"kind": "note", "who": "", "text": text})
+
+    def _add(self, entry):
+        entry["time"] = time.strftime("%H:%M")
+        self.entries.append(entry)
+        del self.entries[:-self.KEEP]
+        self._render(force_bottom=entry["kind"] == "me")
+
+    def _render(self, force_bottom=False):
+        bar = self.log.verticalScrollBar()
+        at_bottom, pos = bar.value() >= bar.maximum() - 8, bar.value()
+        if self.entries:
+            body = "".join(self._html(i, e) for i, e in enumerate(self.entries))
+        else:
+            body = (f'<p align="center" style="color:{C["muted"]}; margin-top:40px">Pass text and snippets between '
+                    f'computers here. Messages are end-to-end encrypted like your files, kept only until you '
+                    f'close Span, and can be up to {core.human(core.MAX_CHAT)} each.</p>')
+        self.log.setHtml(body)
+
+        def scroll():
+            bar.setValue(bar.maximum() if at_bottom or force_bottom else pos)
+        scroll()
+        QTimer.singleShot(0, scroll)  # again once the layout has settled
+
+    def _html(self, i, e):
+        """One message. Text from the network is always escaped, never rendered as markup."""
+        muted = C["muted"]
+        if e["kind"] == "note":
+            return (f'<p align="center" style="color:{muted}; font-size:8.5pt; margin:8px 0">'
+                    f'{e["time"]} &nbsp;{html.escape(e["text"])}</p>')
+        mine = e["kind"] == "me"
+        who = "You" + (f" to {e['who']}" if len(self._targets()) > 1 else "") if mine else e["who"]
+        text, more = e["text"], ""
+        if len(text) > self.PREVIEW:
+            more = (f'<br><span style="color:{muted}">... and {len(text) - self.PREVIEW:,} more characters. '
+                    f'Copy gets the whole message.</span>')
+            text = text[:self.PREVIEW]
+        body = html.escape(text).replace("\n", "<br>")
+        return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:10px">'
+                f'<tr><td style="padding-bottom:3px">'
+                f'<span style="color:{C["local"] if mine else C["remote"]}; font-weight:600">{html.escape(who)}</span>'
+                f'<span style="color:{muted}"> &nbsp;{e["time"]} &nbsp;</span>'
+                f'<a href="copy:{i}" style="color:{muted}">Copy</a></td></tr>'
+                f'<tr><td bgcolor="{C["local_tint"] if mine else C["remote_tint"]}" style="padding:7px 9px">'
+                f'<p style="white-space:pre-wrap; margin:0">{body}{more}</p></td></tr></table>')
+
+
 # -------------------------------------------------------------------- dialogs
 
 class AskDialog(QDialog):
@@ -691,6 +945,7 @@ class AskDialog(QDialog):
         t = QLabel(title)
         t.setObjectName("dialogTitle")
         t.setWordWrap(True)
+        t.setTextFormat(Qt.TextFormat.PlainText)  # contains the other computer's chosen name
         v.addWidget(t)
         b = QLabel(body)
         b.setWordWrap(True)
@@ -840,7 +1095,8 @@ class MainWindow(QMainWindow):
 
         self.disc = core.Discovery(self.cfg.get("name") or core.socket.gethostname()).start()
         self.recv = core.Receiver(lambda: self.share, self._ask_push, self._rx_event,
-                                  ask_browse=self._ask_browse, get_name=lambda: self.disc.name)
+                                  ask_browse=self._ask_browse, get_name=lambda: self.disc.name,
+                                  ask_chat=self._ask_chat, on_chat=lambda link: ui(lambda: self._chat_opened(link)))
 
         self.setWindowTitle(core.APP)
         self.resize(1220, 740)
@@ -885,6 +1141,12 @@ class MainWindow(QMainWindow):
         self.relay_label = QLabel()
         self.relay_label.setObjectName("role")
         top.addWidget(self.relay_label)
+        self.chat_btn = QPushButton("Chat")
+        self.chat_btn.setObjectName("chatToggle")
+        self.chat_btn.setCheckable(True)
+        self.chat_btn.setToolTip("Show or hide the chat, for passing text between computers")
+        self.chat_btn.clicked.connect(self.show_chat)
+        top.addWidget(self.chat_btn)
         settings = QPushButton("Settings")
         settings.clicked.connect(lambda: SettingsDialog(self).exec())
         top.addWidget(settings)
@@ -896,7 +1158,12 @@ class MainWindow(QMainWindow):
         self.bridge = Bridge(self)
         body.addWidget(self.bridge)
         body.addWidget(self._build_remote(), 1)
+        self.chat = ChatPane(self)
+        self.chat.hide()
+        body.addWidget(self.chat)
         outer.addLayout(body, 1)
+        for keys, slot in (("Ctrl+Shift+V", self._send_clipboard_shortcut), ("Ctrl+Shift+C", self.chat.copy_last)):
+            QShortcut(QKeySequence(keys), self).activated.connect(slot)
 
         bottom = QHBoxLayout()
         self.status = QLabel()
@@ -1130,6 +1397,7 @@ class MainWindow(QMainWindow):
             self.remote_stack.setCurrentIndex(2)
             self.log(f"Connected to {s.remote_name}. Drag files across to copy them.")
             self.remote_go("")
+            self._open_session_chat(s)
 
         def fail(e):
             if self.pending is not ctl:
@@ -1154,6 +1422,7 @@ class MainWindow(QMainWindow):
         self.remote.populate([])
         self.remote_stack.setCurrentIndex(0)
         self.bridge.set_link("idle")
+        self.chat._update()
 
     def _watch_session(self):
         if self.session and not self.session.alive():
@@ -1161,7 +1430,119 @@ class MainWindow(QMainWindow):
             self.session = None
             self.remote_stack.setCurrentIndex(0)
             self.bridge.set_link("idle")
+            self.chat._update()
             self.log(f"The connection to {name} closed.")
+
+    # ---- chat
+    def show_chat(self, show=True):
+        """Show or hide the chat pane, widening the window to make room for it."""
+        show = bool(show)
+        self.chat_btn.setChecked(show)
+        if show == self.chat.isVisible():
+            return
+        extra = self.chat.minimumWidth() + 10  # the pane plus the gap between panes
+        if not (self.isMaximized() or self.isFullScreen()):
+            avail = self.screen().availableGeometry()
+            g = self.geometry()
+            width = min(g.width() + extra, avail.width()) if show else max(g.width() - extra,
+                                                                         self.minimumWidth())
+            self.resize(width, g.height())
+            if show and self.frameGeometry().right() > avail.right():
+                self.move(max(avail.left(), avail.right() - self.frameGeometry().width()), self.y())
+        self.chat.setVisible(show)
+        if show:
+            self.chat.unread = 0
+            self.chat.input.setFocus()
+            bar = self.chat.log.verticalScrollBar()
+            QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))  # newest message in view
+        self.update_chat_button()
+
+    def update_chat_button(self):
+        n = self.chat.unread
+        self.chat_btn.setText(f"Chat  {n}" if n else "Chat")
+        self.chat_btn.setToolTip(f"{n} new message(s)" if n else "Show or hide the chat, for passing text "
+                                                                  "between computers")
+        self.chat_btn.setProperty("unread", bool(n))
+        repolish(self.chat_btn)
+
+    def _send_clipboard_shortcut(self):
+        if self.chat.links:
+            self.show_chat(True)
+        self.chat.send_clipboard()
+
+    def _open_session_chat(self, s):
+        """Every opened folder gets a chat with that computer; no extra approval is needed."""
+        self.chat._update()
+
+        def done(link):
+            if s is not self.session:
+                link.close()
+                return
+            self.chat.add_link(link)
+
+        def fail(e):
+            if s is self.session:
+                self.chat.note(f"Chat with {s.remote_name} isn't available: {core.friendly(e)}.")
+        background(s.open_chat, done, fail)
+
+    def _chat_opened(self, link):
+        """A chat arrived from another computer (receiver thread handed it over)."""
+        self.chat.add_link(link)
+        if not link.via_session:  # you just clicked Allow, so show it
+            self.show_chat(True)
+
+    def _chosen_target(self):
+        """(label, host, port, connect) for the computer chosen on the right, or None."""
+        typed = self.addr.text().strip()
+        if typed:
+            try:
+                host, port = core.parse_target(typed)
+            except ValueError as e:
+                self.set_status(str(e))
+                return None
+            return typed, host, port, None
+        item = self.devices.currentItem()
+        if not item:
+            self.set_status("Choose a computer in the list on the right, or type its address.")
+            return None
+        p = item.data(Qt.ItemDataRole.UserRole)
+        if p["via"] == "lan":
+            return p["name"], p["ip"], p["port"], None
+        if not self.relay:
+            return None
+        relay, rid = self.relay, p["id"]
+        return p["name"], None, None, lambda: relay.connect_to(rid)
+
+    def start_chat(self):
+        """Ask the chosen computer for a chat only, without opening its shared folder."""
+        chosen = self._chosen_target()
+        if not chosen:
+            return
+        label, host, port, connect = chosen
+        ctl = core.SendControl()
+        self.chat.pending = ctl
+        self.chat.note(f"Asking {label} for a chat...")
+        self.chat._update()
+
+        def on_code(code):
+            ui(lambda: self.chat.note(f"Verification code {code}. {label} should see the same code "
+                                      "before they click Allow."))
+
+        def finish():
+            if self.chat.pending is ctl:
+                self.chat.pending = None
+            self.chat._update()
+
+        def done(link):
+            finish()
+            self.chat.add_link(link)
+
+        def fail(e):
+            finish()
+            self.chat.note("Cancelled." if isinstance(e, core.Cancelled)
+                           else f"Couldn't start a chat with {label}: {core.friendly(e)}.")
+
+        background(lambda: core.open_chat(host, port, self.disc.name, on_code, connect, ctl), done, fail)
 
     # ---- remote pane: browsing
     def remote_join(self, name):
@@ -1249,6 +1630,15 @@ class MainWindow(QMainWindow):
             d = AskDialog(self, f"Let {sender} open your shared folder?",
                           f"{sender} ({ip}) will be able to see, download and add files in this folder:",
                           code, "Allow", "Deny", path=self.share)
+            return d.exec() == QDialog.DialogCode.Accepted
+        return bool(wait_for_ui(ask))
+
+    def _ask_chat(self, sender, ip, code):
+        def ask():
+            self._raise()
+            d = AskDialog(self, f"Chat with {sender}?",
+                          f"{sender} ({ip}) wants to chat with you. Messages are end-to-end encrypted. "
+                          "This does not give them access to your files.", code, "Allow", "Deny")
             return d.exec() == QDialog.DialogCode.Accepted
         return bool(wait_for_ui(ask))
 
@@ -1381,12 +1771,17 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         self._save_cfg()
+        links = list(self.chat.links)
+        self.chat.close_all()
         if self.session:
             self.session.close()
         self.disc.stop()
         self.recv.stop()
         if self.relay:
             self.relay.stop()
+        deadline = time.time() + 1.0  # a moment for open chats to say goodbye
+        for link in links:
+            link.wait(max(0.0, deadline - time.time()))
         e.accept()
 
 
